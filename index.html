@@ -166,10 +166,11 @@
   <div class="save-wrap">
     <button id="saveBtn" class="solid">Сохранить ▾</button>
     <div class="menu" id="saveMenu" hidden>
+      <button id="exportVid">Сохранить анимацию · всё видео (WebM)</button>
       <button id="savePng">Картинка PNG · текущий кадр</button>
       <button id="copyTxt">Скопировать как текст</button>
-      <button id="rec" class="rec">Записать видео · WebM</button>
-      <div class="menu-hint">Анимацию (видео, вебкамеру) сохраняй через запись WebM.</div>
+      <button id="rec" class="rec">Записать с камеры · старт/стоп</button>
+      <div class="menu-hint" id="menuHint"></div>
     </div>
   </div>
 </header>
@@ -761,11 +762,29 @@
 
   const saveBtn = $("saveBtn"), saveMenu = $("saveMenu");
   const menuOpen = (v) => { saveMenu.hidden = !v; };
+  const exportState = { active: false, rec: null, cancelled: false };
 
-  // кнопка «Сохранить»: во время записи она же останавливает, иначе открывает меню
+  // меню подстраивается под источник: видео даёт полный экспорт, камера — ручную запись
+  function refreshMenu() {
+    const t = source ? source.type : "image";
+    $("exportVid").style.display = t === "video"  ? "" : "none";
+    $("rec").style.display       = t === "webcam" ? "" : "none";
+    $("menuHint").textContent =
+      t === "video"  ? "Анимация запишется целиком, от 0 до конца ролика, в реальном времени." :
+      t === "webcam" ? "Живая запись с камеры: старт и стоп вручную." :
+                       "Для фото доступны PNG и текст. Видео и вебкамера дают анимацию.";
+  }
+
+  function setBusy(on, text) {
+    saveBtn.classList.toggle("recmode", on);
+    saveBtn.textContent = on ? text : "Сохранить ▾";
+  }
+
+  // «Сохранить»: при экспорте отменяет, при ручной записи останавливает, иначе открывает меню
   saveBtn.onclick = () => {
+    if (exportState.active) { cancelExport(); return; }
     if (recorder && recorder.state === "recording") { stopRec(); return; }
-    menuOpen(saveMenu.hidden);
+    refreshMenu(); menuOpen(saveMenu.hidden);
   };
   document.addEventListener("click", (e) => { if (!e.target.closest(".save-wrap")) menuOpen(false); });
   document.addEventListener("keydown", (e) => { if (e.key === "Escape") menuOpen(false); });
@@ -782,24 +801,72 @@
     catch (e) { download(new Blob([txt], {type:"text/plain"}), "ascii.txt"); toast("Скопировать нельзя, сохранил в .txt"); }
   };
 
+  function pickMime() {
+    return ["video/webm;codecs=vp9","video/webm;codecs=vp8","video/webm"]
+      .find(m => MediaRecorder.isTypeSupported(m)) || "";
+  }
+
+  // ---- полный экспорт видео: вся ASCII-анимация от 0 до конца исходника ----
+  $("exportVid").onclick = exportVideo;
+  async function exportVideo() {
+    if (!source || source.type !== "video") { toast("Экспорт доступен для видео"); return; }
+    if (!out.captureStream) { toast("Запись не поддерживается браузером"); return; }
+    menuOpen(false);
+    const v = source.el;
+    let rec;
+    try { const m = pickMime(); rec = new MediaRecorder(out.captureStream(30), m ? {mimeType:m} : undefined); }
+    catch (e) { toast("Не удалось начать экспорт"); return; }
+
+    const parts = [];
+    rec.ondataavailable = e => e.data.size && parts.push(e.data);
+    const prev = { loop: v.loop, time: v.currentTime, paused: v.paused };
+    exportState.active = true; exportState.rec = rec; exportState.cancelled = false;
+    v.loop = false;
+
+    const onProg = () => { if (v.duration) setBusy(true, `● Экспорт ${v.currentTime.toFixed(1)} / ${v.duration.toFixed(1)} с · стоп`); };
+    const onEnd  = () => { if (rec.state === "recording") rec.stop(); };
+    const cleanup = () => {
+      v.removeEventListener("timeupdate", onProg);
+      v.removeEventListener("ended", onEnd);
+      v.loop = prev.loop; try { v.currentTime = prev.time; } catch (e) {}
+      if (prev.paused) v.pause();
+      exportState.active = false; exportState.rec = null; setBusy(false);
+    };
+    rec.onstop = () => {
+      if (!exportState.cancelled && parts.length) { download(new Blob(parts, {type:"video/webm"}), "ascii-video.webm"); toast("Видео сохранено"); }
+      else toast("Экспорт отменён");
+      cleanup();
+    };
+
+    v.addEventListener("timeupdate", onProg);
+    v.addEventListener("ended", onEnd);
+    setBusy(true, "● Подготовка…");
+    // перематываем в начало и стартуем запись ровно с 0
+    try { v.pause(); v.currentTime = 0; } catch (e) {}
+    await new Promise(res => { const s = () => { v.removeEventListener("seeked", s); res(); }; v.addEventListener("seeked", s); setTimeout(res, 800); });
+    rec.start();
+    v.play().catch(() => {});
+    toast("Экспорт идёт в реальном времени, дождитесь конца ролика");
+  }
+  function cancelExport() { exportState.cancelled = true; if (exportState.rec && exportState.rec.state === "recording") exportState.rec.stop(); }
+
+  // ---- ручная запись (вебкамера, у неё нет фиксированной длины) ----
   let recorder = null, chunks = [];
   function startRec() {
     if (!out.captureStream) { toast("Запись не поддерживается браузером"); return; }
-    const mime = ["video/webm;codecs=vp9","video/webm;codecs=vp8","video/webm"]
-      .find(m => MediaRecorder.isTypeSupported(m)) || "";
-    try { recorder = new MediaRecorder(out.captureStream(30), mime ? {mimeType:mime} : undefined); }
+    try { const m = pickMime(); recorder = new MediaRecorder(out.captureStream(30), m ? {mimeType:m} : undefined); }
     catch (e) { toast("Не удалось начать запись"); return; }
     chunks = [];
     recorder.ondataavailable = e => e.data.size && chunks.push(e.data);
     recorder.onstop = () => {
-      download(new Blob(chunks, {type:"video/webm"}), "ascii.webm"); toast("WebM сохранён");
-      $("rec").classList.remove("on"); $("rec").textContent = "Записать видео · WebM";
-      saveBtn.classList.remove("recmode"); saveBtn.textContent = "Сохранить ▾";
+      download(new Blob(chunks, {type:"video/webm"}), "ascii-camera.webm"); toast("Запись сохранена");
+      $("rec").classList.remove("on"); $("rec").textContent = "Записать с камеры · старт/стоп";
+      setBusy(false);
     };
     recorder.start();
     menuOpen(false);
     $("rec").classList.add("on"); $("rec").textContent = "Остановить запись";
-    saveBtn.classList.add("recmode"); saveBtn.textContent = "● Стоп запись";
+    setBusy(true, "● Стоп запись");
     toast("Идёт запись. Нажмите «Стоп запись», чтобы сохранить");
   }
   function stopRec() { if (recorder && recorder.state === "recording") recorder.stop(); }
